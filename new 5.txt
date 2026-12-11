@@ -1,0 +1,442 @@
+import csv
+import gc
+import math
+import shutil
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import faiss
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from numba import njit, prange
+from scipy import stats
+NEWICK = Path("/home/meinhold/STA221_data/metazoa_synthetic.nwk")
+OUT = Path("/home/meinhold/STA221_outputs/")
+DIMS = (32, 64, 128, 256, 512, 1024)
+LR_GRID = (0.02, 0.05, 0.1, 0.2)
+PILOT_STEPS = 300
+FULL_STEPS = 100_000
+BATCH = 65_536
+WARMUP = 100
+LOG_EVERY = 1000
+STRATA = ("L", "I", "G", "P", "R")
+BASE_PROP = (0.2, 0.25, 0.2, 0.15, 0.2)
+N_NORM = 5000
+N_VAL_PAIRS = 100000
+N_VAL_TRIPLETS = 2000000
+N_QUERIES = 5000
+TRAIN_SEED = 0
+VAL_SEED = 888
+DEVICE = "cuda"
+DIM = 256
+SWEEP_STEPS = 80_000
+SWEEP_SEEDS = (0,)
+SWEEP_VAL_PAIRS = 10_000_000
+SWEEP_DIR = OUT
+OUT.mkdir(parents=True, exist_ok=True)
+@njit
+def parse(buf, n_max):
+    parent = np.full(n_max, -1, np.int32)
+    start = np.zeros(n_max, np.int64)
+    end = np.zeros(n_max, np.int64)
+    stack = np.empty(n_max, np.int32)
+    sp = 0
+    cur = 0
+    nxt = 1
+    p = 0
+    while buf[p] != 59:
+        c = buf[p]
+        if c == 40:
+            stack[sp] = cur
+            sp += 1
+            parent[nxt] = cur
+            cur = nxt
+            nxt += 1
+            p += 1
+        elif c == 44:
+            parent[nxt] = stack[sp - 1]
+            cur = nxt
+            nxt += 1
+            p += 1
+        elif c == 41:
+            sp -= 1
+            cur = stack[sp]
+            p += 1
+        elif c == 91:
+            depth = 1
+            p += 1
+            while depth > 0:
+                depth += (buf[p] == 91) - (buf[p] == 93)
+                p += 1
+        elif c == 39:
+            start[cur] = p
+            p += 1
+            while buf[p] != 39 or buf[p + 1] == 39:
+                p += 2 if buf[p] == 39 else 1
+            p += 1
+            end[cur] = p
+        elif c <= 32:
+            p += 1
+        else:
+            start[cur] = p
+            while buf[p] > 32 and buf[p] not in (40, 41, 44, 59, 91):
+                p += 1
+            end[cur] = p
+    return parent[:nxt], start[:nxt], end[:nxt]
+
+@njit
+def traverse(parent, offset, children):
+    n = parent.shape[0]
+    cursor = offset[:-1].copy()
+    for v in range(1, n):
+        children[cursor[parent[v]]] = v
+        cursor[parent[v]] += 1
+    order = np.zeros(n, np.int32)
+    depth = np.zeros(n, np.int32)
+    euler = np.zeros(2 * n - 1, np.int32)
+    first = np.zeros(n, np.int32)
+    stack = np.zeros(n, np.int32)
+    cursor[:] = offset[:-1]
+    sp = 1
+    k, t = 1, 1
+    while sp > 0:
+        v = stack[sp - 1]
+        if cursor[v] < offset[v + 1]:
+            c = children[cursor[v]]
+            cursor[v] += 1
+            depth[c] = depth[v] + 1
+            stack[sp] = c
+            sp += 1
+            order[k] = c
+            k += 1
+            first[c] = t
+            euler[t] = c
+            t += 1
+        else:
+            sp -= 1
+            if sp > 0:
+                euler[t] = stack[sp - 1]
+                t += 1
+    return order, depth, euler, first
+
+
+@njit
+def accumulate(order, parent, offset, children):
+    n = order.shape[0]
+    count = (offset[1:] == offset[:-1]).astype(np.int32)
+    for t in range(n - 1, 0, -1):
+        count[parent[order[t]]] += count[order[t]]
+    lo = np.zeros(n, np.int32)
+    for v in order:
+        running = lo[v]
+        for c in children[offset[v]:offset[v + 1]]:
+            lo[c] = running
+            running += count[c]
+    return lo, lo + count
+
+
+@njit(parallel=True, nogil=True)
+def lca_batch(i, j, leaf_node, first, table, log2, depth):
+    out = np.empty(i.shape[0], np.int32)
+    for t in prange(i.shape[0]):
+        l, r = first[leaf_node[i[t]]], first[leaf_node[j[t]]]
+        if l > r:
+            l, r = r, l
+        k = log2[r - l + 1]
+        a, b = table[k, l], table[k, r - (1 << k) + 1]
+        out[t] = a if depth[a] <= depth[b] else b
+    return out
+
+
+class Tree:
+    def __init__(self, path):
+        self.buf = np.append(np.fromfile(path, np.uint8), np.uint8(59))
+        n_max = int(((self.buf == 40) | (self.buf == 44)).sum()) + 1
+        self.parent, self.start, self.end = parse(self.buf, n_max)
+        n = len(self.parent)
+        self.n_children = np.bincount(self.parent[1:], minlength=n)
+        self.offset = np.zeros(n + 1, np.int64)
+        np.cumsum(self.n_children, out=self.offset[1:])
+        self.children = np.empty(n - 1, np.int32)
+        order, self.depth, euler, self.first = traverse(self.parent, self.offset, self.children)
+        self.lo, self.hi = accumulate(order, self.parent, self.offset, self.children)
+        self.count = self.hi - self.lo
+        leaves = np.flatnonzero(self.n_children == 0)
+        self.n_leaves = len(leaves)
+        self.leaf_node = np.empty(self.n_leaves, np.int32)
+        self.leaf_node[self.lo[leaves]] = leaves
+        self.leaf_depth = self.depth[self.leaf_node]
+        m = len(euler)
+        self.table = np.zeros((m.bit_length(), m), np.int32)
+        self.table[0] = euler
+        for k in range(1, m.bit_length()):
+            half, span = 1 << (k - 1), m - (1 << k) + 1
+            a, b = self.table[k - 1, :span], self.table[k - 1, half:half + span]
+            self.table[k, :span] = np.where(self.depth[a] <= self.depth[b], a, b)
+        self.log2 = np.zeros(m + 1, np.int8)
+        for k in range(1, m.bit_length()):
+            self.log2[1 << k: 1 << (k + 1)] = k
+
+    def distance(self, i, j):
+        v = lca_batch(i, j, self.leaf_node, self.first, self.table, self.log2, self.depth)
+        return self.leaf_depth[i] + self.leaf_depth[j] - 2.0 * self.depth[v], v
+
+    def name(self, v):
+        s = bytes(self.buf[self.start[v]:self.end[v]]).decode()
+        return s[1:-1].replace("''", "'") if s.startswith("'") else s
+@njit(nogil=True)
+def child_pos(r, v, offset, children, lo):
+    a, b = offset[v], offset[v + 1] - 1
+    while a < b:
+        m = (a + b + 1) >> 1
+        if lo[children[m]] <= r:
+            a = m
+        else:
+            b = m - 1
+    return a
+
+
+@njit(nogil=True)
+def draw_pair(u, s, ids, offs, offset, children, lo, hi):
+    n_s = offs[s + 1] - offs[s]
+    v = ids[offs[s] + min(int(u[1] * n_s), n_s - 1)]
+    S = hi[v] - lo[v]
+    p1 = child_pos(lo[v] + min(int(u[3] * S), S - 1), v, offset, children, lo)
+    p2 = p1
+    for t in range(4, 8):
+        p2 = child_pos(lo[v] + min(int(u[t] * S), S - 1), v, offset, children, lo)
+        if p2 != p1:
+            break
+    if p2 == p1:
+        nc = offset[v + 1] - offset[v]
+        p2 = offset[v] + min(int(u[8] * (nc - 1)), nc - 2)
+        if p2 >= p1:
+            p2 += 1
+    c1, c2 = children[p1], children[p2]
+    i = lo[c1] + min(int(u[9] * (hi[c1] - lo[c1])), hi[c1] - lo[c1] - 1)
+    j = lo[c2] + min(int(u[10] * (hi[c2] - lo[c2])), hi[c2] - lo[c2] - 1)
+    return i, j, v
+
+
+@njit(parallel=True, nogil=True)
+def pair_kernel(U, cum, ids, offs, offset, children, lo, hi, L):
+    B = U.shape[0]
+    i, j, v = np.empty(B, np.int32), np.empty(B, np.int32), np.empty(B, np.int32)
+    s = np.empty(B, np.int8)
+    for t in prange(B):
+        u = U[t]
+        k = 0
+        while k < 4 and u[0] >= cum[k]:
+            k += 1
+        s[t] = k
+        if k == 4:
+            a = min(int(u[9] * L), L - 1)
+            b = min(int(u[10] * L), L - 1)
+            if a == b:
+                b = (a + 1 + min(int(u[11] * (L - 1)), L - 2)) % L
+            i[t], j[t], v[t] = a, b, 0
+        else:
+            i[t], j[t], v[t] = draw_pair(u, k, ids, offs, offset, children, lo, hi)
+    return i, j, v, s
+
+
+@njit(parallel=True, nogil=True)
+def triplet_kernel(U, cum, ids, offs, offset, children, parent, depth, lo, hi):
+    B = U.shape[0]
+    out = np.zeros((B, 5), np.int32)
+    ok = np.zeros(B, np.bool_)
+    for t in prange(B):
+        x = U[t]
+        s = 0
+        while s < 3 and x[0] >= cum[s]:
+            s += 1
+        a, p, u = draw_pair(x, s, ids, offs, offset, children, lo, hi)
+        if depth[u] == 0:
+            continue
+        w, cf = u, u
+        for _ in range(1 + min(int(x[12] * depth[u]), depth[u] - 1)):
+            cf, w = w, parent[w]
+        while w >= 0 and offset[w + 1] - offset[w] < 2:
+            cf, w = w, parent[w]
+        if w < 0:
+            continue
+        size = hi[w] - lo[w] - (hi[cf] - lo[cf])
+        n = lo[w] + min(int(x[13] * size), size - 1)
+        if n >= lo[cf]:
+            n += hi[cf] - lo[cf]
+        out[t, 0], out[t, 1], out[t, 2], out[t, 3], out[t, 4] = a, p, n, u, w
+        ok[t] = True
+    return out, ok
+
+
+class Sampler:
+    def __init__(self, tree, seed, proportions=BASE_PROP):
+        self.t, self.seed, self.proportions = tree, seed, tuple(proportions)
+        valid = tree.n_children >= 2
+        t1, t2 = np.quantile(tree.count[valid], [0.75, 0.99]).astype(int)
+        t2 = max(t2, t1 + 1)
+        strata = [np.flatnonzero(valid & m) for m in
+                  (tree.count <= t1, (tree.count > t1) & (tree.count <= t2),
+                   tree.count > t2, tree.n_children >= 3)]
+        self.ids = np.concatenate(strata)
+        self.offs = np.cumsum([0] + [len(x) for x in strata])
+        self.cum = np.cumsum(proportions)
+        self.cum[-1] = 2.0
+        self.cum_trip = np.cumsum(proportions[:4]) / sum(proportions[:4])
+        self.cum_trip[-1] = 2.0
+
+    def pairs(self, batch_id, size, strata=False):
+        t = self.t
+        U = np.random.default_rng([batch_id, self.seed, 0]).random((size, 12))
+        i, j, v, s = pair_kernel(U, self.cum, self.ids, self.offs, t.offset, t.children,
+                                 t.lo, t.hi, t.n_leaves)
+        m = s == 4
+        v[m] = lca_batch(i[m], j[m], t.leaf_node, t.first, t.table, t.log2, t.depth)
+        D = t.leaf_depth[i] + t.leaf_depth[j] - 2.0 * t.depth[v]
+        return (i, j, D, s) if strata else (i, j, D)
+
+    def triplets(self, n):
+        t = self.t
+        parts, got, b = [], 0, 10**6
+        while got < n:
+            U = np.random.default_rng([b, self.seed, 1]).random((200_000, 16))
+            x, ok = triplet_kernel(U, self.cum_trip, self.ids, self.offs, t.offset, t.children,
+                                   t.parent, t.depth, t.lo, t.hi)
+            a, p, neg, u, w = x[ok].T
+            d_ap = t.leaf_depth[a] + t.leaf_depth[p] - 2.0 * t.depth[u]
+            d_an = t.leaf_depth[a] + t.leaf_depth[neg] - 2.0 * t.depth[w]
+            parts.append(x[ok][d_ap < d_an, :3])
+            got += len(parts[-1])
+            b += 1
+        return np.concatenate(parts)[:n].T
+
+def train(sampler, scale_log, d, lr, steps, warmup, verbose=True):
+    def target(D):
+        return (np.log1p(D) / scale_log).astype(np.float32)
+
+    def batch(b):
+        i, j, D = sampler.pairs(b, BATCH)
+        return torch.from_numpy(np.concatenate([i, j]).astype(np.int64)), torch.from_numpy(target(D))
+
+    L = sampler.t.n_leaves
+    c = np.median(target(sampler.pairs(10**9, 20_000)[2])) / math.sqrt(2.0)
+    g = torch.Generator().manual_seed(sampler.seed)
+    E = torch.empty(L, d, device=DEVICE)
+    for a in range(0, L, 1_000_000):
+        rows = min(1_000_000, L - a)
+        E[a:a + rows] = (torch.randn(rows, d, generator=g) * (float(c) / math.sqrt(d))).to(DEVICE)
+    G = torch.zeros(L, device=DEVICE)
+    log_s = torch.zeros((), device=DEVICE, requires_grad=True)
+    s_opt = torch.optim.Adam([log_s], lr=1e-2)
+
+    with ThreadPoolExecutor(1) as pool:
+        queue = deque(pool.submit(batch, b) for b in range(4))
+        for step in range(steps):
+            idx, y = (x.to(DEVICE) for x in queue.popleft().result())
+            queue.append(pool.submit(batch, step + 4))
+            if step < warmup:
+                lr_t = lr * (step + 1) / warmup
+            else:
+                frac = (step - warmup) / (steps - warmup)
+                lr_t = lr * (0.1 + 0.45 * (1 + math.cos(math.pi * frac)))
+            rows = E[idx].requires_grad_()
+            ri, rj = rows.chunk(2)
+            dist = torch.sqrt(((ri - rj) ** 2).sum(-1) + 1e-8)
+            loss = F.huber_loss(log_s.exp() * dist, y)
+            s_opt.zero_grad()
+            loss.backward()
+            u, inv = torch.unique(idx, return_inverse=True)
+            grad = torch.zeros(len(u), d, device=DEVICE).index_add_(0, inv, rows.grad)
+            G[u] += grad.pow(2).mean(1)
+            E[u] -= lr_t * grad / (G[u].sqrt() + 1e-10).unsqueeze(1)
+            s_opt.step()
+            if verbose and (step + 1) % LOG_EVERY == 0:
+                print(f"d={d} lr={lr} step={step + 1} loss={loss.item():.5f}", flush=True)
+    return E, log_s.exp().item()
+
+@torch.no_grad()
+def predict(E, s, i, j):
+    i, j = (torch.from_numpy(np.asarray(x, np.int64)) for x in (i, j))
+    return np.concatenate([(s * (E[a.to(DEVICE)] - E[b.to(DEVICE)]).norm(dim=1)).cpu().numpy()
+                           for a, b in zip(i.split(1_000_000), j.split(1_000_000))])
+
+
+def recall_at_10(tree, E, queries):
+    X = E.cpu().numpy()
+    index = faiss.IndexFlatL2(X.shape[1])
+    index.add(X)
+    neighbors = index.search(X[queries], 11)[1]
+    everyone = np.arange(tree.n_leaves, dtype=np.int32)
+    hits = []
+    for q, nb in zip(queries, neighbors):
+        D = tree.distance(np.full_like(everyone, q), everyone)[0]
+        D[q] = np.inf
+        hits.append(np.mean(D[nb[nb != q][:10]] <= np.partition(D, 9)[9]))
+    return float(np.mean(hits))
+
+def evaluate(tree, E, s, C, n_pairs=None, per_stratum=False):
+    n = n_pairs or len(C["vi"])
+    vi, vj, vy, vs = C["vi"][:n], C["vj"][:n], C["vy"][:n], C["vs"][:n]
+    pred = predict(E, s, vi, vj)
+    row = {"spearman": stats.spearmanr(pred, vy)[0]}
+    if per_stratum:
+        for k, name in enumerate(STRATA):
+            m = vs == k
+            row[f"rho_{name}"] = stats.spearmanr(pred[m], vy[m])[0]
+    row["triplet_acc"] = float(np.mean(predict(E, s, C["ta"], C["tp"]) < predict(E, s, C["ta"], C["tn"])))
+    row["recall@10"] = recall_at_10(tree, E, C["queries"])
+    return row
+
+
+def prepare(newick):
+    tree = Tree(newick)
+    print(f"{tree.n_leaves:,} leaves, {len(tree.parent):,} nodes, device {DEVICE}", flush=True)
+    with open(OUT / "index_to_ott.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["pc_index", "ott_id"])
+        w.writerows((r, tree.name(v)) for r, v in enumerate(tree.leaf_node))
+    sampler = Sampler(tree, TRAIN_SEED)
+    logs, got, b = [], 0, 10**9
+    while got < N_NORM:
+        logs.append(np.log1p(sampler.pairs(b, 4096)[2]))
+        got, b = got + 4096, b + 1
+    scale_log = float(np.concatenate(logs)[:N_NORM].mean())
+    val = Sampler(tree, VAL_SEED)
+    parts = [val.pairs(b, min(200_000, N_VAL_PAIRS - a), strata=True)
+             for b, a in enumerate(range(0, N_VAL_PAIRS, 200_000))]
+    vi, vj, vD, vs = (np.concatenate(x) for x in zip(*parts))
+    del parts
+    vy = (np.log1p(vD) / scale_log).astype(np.float32)
+    del vD
+    ta, tp, tn = val.triplets(N_VAL_TRIPLETS)
+    queries = np.random.default_rng(0).choice(tree.n_leaves, min(N_QUERIES, tree.n_leaves), replace=False)
+    C = dict(vi=vi, vj=vj, vy=vy, vs=vs, ta=ta, tp=tp, tn=tn, queries=queries, scale_log=scale_log)
+    return tree, C
+
+tree, C = prepare(NEWICK)
+path = OUT / "results.csv"
+results = pd.read_csv(path).to_dict("records")
+done = {int(r["d"]) for r in results}
+sampler = Sampler(tree, TRAIN_SEED)
+for d in DIMS:
+    if d in done:
+        continue
+    score = {}
+    for lr in LR_GRID:
+        E, s = train(sampler, C["scale_log"], d, lr, PILOT_STEPS, min(WARMUP, PILOT_STEPS // 5))
+        score[lr] = stats.spearmanr(predict(E, s, C["vi"][:50_000], C["vj"][:50_000]), C["vy"][:50_000])[0]
+        lr = max(score, key=score.get)
+        E, s = train(sampler, C["scale_log"], d, lr, FULL_STEPS, WARMUP)
+        np.save(OUT / f"E_{d}.npy", E.cpu().numpy())
+        row = {"d": d, "lr": lr, "s": s, **evaluate(tree, E, s, C)}
+        results.append(row)
+        print(row, flush=True)
+        pd.DataFrame(results).to_csv(path, index=False)
+        del E
+        gc.collect()
+        torch.cuda.empty_cache()
+
